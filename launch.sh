@@ -388,17 +388,24 @@ cleanup() {
 }
 
 main() {
-    # shellcheck disable=SC3040 # busybox ash supports pipefail
-    set -euxo pipefail
+    # Log before anything else can fail, so a launch that dies early still leaves a trace.
+    mkdir -p "$LOGS_PATH"
+    rm -f "$LOGS_PATH/NDS.txt"
+    exec >>"$LOGS_PATH/NDS.txt" 2>&1
+
+    set -eux
+    # Not every /bin/sh has pipefail, and a set that fails exits the shell, so only enable it
+    # where it exists.
+    # shellcheck disable=SC3040
+    if (set -o pipefail) 2>/dev/null; then
+        set -o pipefail
+    fi
 
     CPU_POLICY_DIR=""
     TEMP_ROM_DIR=""
 
     nds_normalize_platform
     nds_init_env
-
-    rm -f "$LOGS_PATH/NDS.txt"
-    exec >>"$LOGS_PATH/NDS.txt" 2>&1
 
     echo "$0" "$@"
 
