@@ -768,3 +768,101 @@ pre_rc11_config() {
     [ "$status" -eq 0 ]
     [[ "$output" == *"does not support h700"* ]]
 }
+
+# Stand in for everything main touches outside the pak: the bind mounts, power control, the
+# cpufreq policy and DraStic itself, which records the arguments it was launched with.
+fake_launch() {
+    fake_pak "$@"
+
+    mkdir -p "$PACK_DIR/bin"
+    for stub in mount umount minui-power-control; do
+        printf '#!/bin/sh\nexit 0\n' >"$PACK_DIR/bin/$stub"
+        chmod +x "$PACK_DIR/bin/$stub"
+    done
+
+    DRASTIC_ARGS="$BATS_TEST_TMPDIR/drastic-args"
+    cat >"$EMU_DIR/drastic" <<STUB
+#!/bin/sh
+printf '%s\n' "\$@" >"$DRASTIC_ARGS"
+[ ! -f "\$1" ] || echo "rom present" >>"$DRASTIC_ARGS"
+STUB
+    chmod +x "$EMU_DIR/drastic"
+
+    CPU_DIR="$BATS_TEST_TMPDIR/cpufreq"
+    mkdir -p "$CPU_DIR"
+    echo "480000 1008000 1608000 2000000" >"$CPU_DIR/scaling_available_frequencies"
+    echo "schedutil" >"$CPU_DIR/scaling_governor"
+    echo "480000" >"$CPU_DIR/scaling_min_freq"
+    echo "2000000" >"$CPU_DIR/scaling_max_freq"
+
+    ROM="$SDCARD_PATH/Roms/Nintendo DS (NDS)/Game.nds"
+    mkdir -p "${ROM%/*}"
+    echo "rom" >"$ROM"
+}
+
+# Run main the way the launcher does, under the given shell, against the fake cpufreq policy.
+run_main() {
+    shell="$1"
+    shift
+    # shellcheck disable=SC2016
+    run "$shell" -c '. "$REPO_DIR/launch.sh"; NDS_CPU_POLICY_DIRS="$1"; shift; main "$@"' sh "$CPU_DIR" "$@"
+}
+
+@test "main launches drastic with the rom" {
+    fake_launch h700 rg40xxh
+
+    run_main sh "$ROM"
+    [ "$status" -eq 0 ]
+    [ "$(head -1 "$DRASTIC_ARGS")" = "$ROM" ]
+    grep -q "^rom present$" "$DRASTIC_ARGS"
+}
+
+@test "main writes its trace to the log" {
+    fake_launch h700 rg40xxh
+    [ ! -d "$LOGS_PATH" ]
+
+    run_main sh "$ROM"
+    [ "$status" -eq 0 ]
+    [ -f "$LOGS_PATH/NDS.txt" ]
+    grep -q "Seeding DraStic config from the rg40xx-h profile" "$LOGS_PATH/NDS.txt"
+    grep -q "drastic" "$LOGS_PATH/NDS.txt"
+}
+
+# Some /bin/sh builds have no pipefail, and failing to set it used to exit before DraStic started
+# or the log was written.
+@test "main launches drastic under a shell without pipefail" {
+    command -v dash >/dev/null 2>&1 || skip "dash is not installed"
+    fake_launch h700 rg40xxh
+
+    run_main dash "$ROM"
+    [ "$status" -eq 0 ]
+    [ "$(head -1 "$DRASTIC_ARGS")" = "$ROM" ]
+    [ -f "$LOGS_PATH/NDS.txt" ]
+}
+
+@test "main restores the cpu governor on exit" {
+    fake_launch h700 rg40xxh
+
+    run_main sh "$ROM"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$CPU_DIR/scaling_governor")" = "schedutil" ]
+    [ "$(cat "$CPU_DIR/scaling_min_freq")" = "480000" ]
+    [ "$(cat "$CPU_DIR/scaling_max_freq")" = "2000000" ]
+}
+
+@test "main extracts a zipped rom and removes it on exit" {
+    command -v zip >/dev/null || skip "zip is not installed"
+    command -v unzip >/dev/null || skip "unzip is not installed"
+    fake_launch h700 rg40xxh
+    ln -sf "$(command -v unzip)" "$PACK_DIR/bin/unzip"
+
+    zipped_rom="${ROM%.nds}.zip"
+    (cd "${ROM%/*}" && zip -q "$zipped_rom" Game.nds)
+
+    run_main sh "$zipped_rom"
+    [ "$status" -eq 0 ]
+    extracted="$(head -1 "$DRASTIC_ARGS")"
+    [ "${extracted##*/}" = "Game.nds" ]
+    grep -q "^rom present$" "$DRASTIC_ARGS"
+    [ ! -e "$extracted" ]
+}
